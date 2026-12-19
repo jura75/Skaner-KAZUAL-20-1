@@ -96,7 +96,7 @@ javascript:(function(){
     window.twLib.init();
   }
 
-  const version = 'v23.0 (Enemy First & Attacking Own Players List)';
+  const version = 'v23.3 (Overrides + Direction + Spot Check)';
   const coordinateRegex = /\d{1,3}\|\d{1,3}/g;
 
   let globalDraggingState = { isDragging: false, targetWin: null, startX: 0, startY: 0, startLeft: 0, startTop: 0 };
@@ -117,11 +117,11 @@ javascript:(function(){
         const dy = e.clientY - globalResizingState.startY;
         const dir = globalResizingState.resizeDir;
 
-        if (dir.includes('right')) { activeContainer.style.width = `${Math.max(550, globalResizingState.startWidth + dx)}px`; activeContainer.style.maxWidth = 'none'; }
+        if (dir.includes('right')) { activeContainer.style.width = `${Math.max(580, globalResizingState.startWidth + dx)}px`; activeContainer.style.maxWidth = 'none'; }
         if (dir.includes('bottom')) { activeContainer.style.height = `${Math.max(450, globalResizingState.startHeight + dy)}px`; activeContainer.style.maxHeight = 'none'; }
         if (dir.includes('left')) {
           const newWidth = globalResizingState.startWidth - dx;
-          if (newWidth >= 550) { activeContainer.style.width = `${newWidth}px`; activeContainer.style.left = `${globalResizingState.startLeft + dx}px`; activeContainer.style.maxWidth = 'none'; }
+          if (newWidth >= 580) { activeContainer.style.width = `${newWidth}px`; activeContainer.style.left = `${globalResizingState.startLeft + dx}px`; activeContainer.style.maxWidth = 'none'; }
         }
         if (dir.includes('top')) {
           const newHeight = globalResizingState.startHeight - dy;
@@ -163,12 +163,31 @@ javascript:(function(){
 
   $('#twAdvancedScannerWin').remove();
 
+  const overridesKey = `tw_scanner_overrides_${game_data.world}`;
+  function loadOverrides() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(overridesKey) || '{}');
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+  function saveOverrides(mapObj) {
+    localStorage.setItem(overridesKey, JSON.stringify(mapObj || {}));
+  }
+  function normalizeNameKey(name) {
+    return String(name || '').trim().toLowerCase();
+  }
+
   let savedEnemy = localStorage.getItem(`tw_scanner_enemy_${game_data.world}`) || '';
   let savedOwn = localStorage.getItem(`tw_scanner_own_${game_data.world}`) || '';
   let savedMaxDist = localStorage.getItem(`tw_scanner_maxdist_${game_data.world}`) || '';
   let savedHideReservations = localStorage.getItem(`tw_scanner_hidereservations_${game_data.world}`) === 'true';
+  let savedShowUnpaired = localStorage.getItem(`tw_scanner_showunpaired_${game_data.world}`) !== 'false';
+  let savedBpThreshold = localStorage.getItem(`tw_scanner_bpthreshold_${game_data.world}`) || '1500';
+  let savedRatioDir = localStorage.getItem(`tw_scanner_ratiodir_${game_data.world}`) || 'one_way';
 
-  let savedRatioMode = localStorage.getItem(`tw_scanner_ratiomode_${game_data.world}`) || '20_1';
+  let savedRatioMode = localStorage.getItem(`tw_scanner_ratiomode_${game_data.world}`) || 'auto';
   let savedCustomRatio = localStorage.getItem(`tw_scanner_customratio_${game_data.world}`) || '20';
   let savedCasualPct = localStorage.getItem(`tw_scanner_casualpct_${game_data.world}`) || '20';
 
@@ -176,28 +195,90 @@ javascript:(function(){
     return Number(num || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   }
 
-  function getAttackWindowRange(points, mode, customRatioVal, casualPctVal) {
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function parseWorldConfigXml(xmlText) {
+    let cfg = { ratio: 20, ratioDays: 0, speed: null, unitSpeed: null };
+    if (!xmlText) return cfg;
+    try {
+      let doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+      let ratioEl = doc.querySelector('config > ratio, ratio');
+      let daysEl = doc.querySelector('config > ratio_days, ratio_days');
+      let speedEl = doc.querySelector('config > speed, speed');
+      let unitSpeedEl = doc.querySelector('config > unit_speed, unit_speed');
+      if (ratioEl && ratioEl.textContent.trim() !== '') {
+        let r = parseFloat(ratioEl.textContent.trim());
+        if (!isNaN(r) && r > 0) cfg.ratio = r;
+      }
+      if (daysEl && daysEl.textContent.trim() !== '') {
+        cfg.ratioDays = parseInt(daysEl.textContent.trim(), 10) || 0;
+      }
+      if (speedEl) cfg.speed = speedEl.textContent.trim();
+      if (unitSpeedEl) cfg.unitSpeed = unitSpeedEl.textContent.trim();
+    } catch (e) {}
+    return cfg;
+  }
+
+  function getEffectiveRatioFactor(mode, customRatioVal, worldCfg) {
+    if (mode === 'auto') return (worldCfg && worldCfg.ratio > 0) ? worldCfg.ratio : 20;
+    if (mode === '20_1') return 20;
+    if (mode === 'custom_ratio') return Math.max(1, parseFloat(customRatioVal) || 20);
+    return Infinity;
+  }
+
+  function getAttackWindowRange(points, mode, customRatioVal, casualPctVal, worldCfg) {
     points = Number(points) || 0;
     if (mode === 'off') return { min: 0, max: Infinity };
-    if (mode === '20_1') return { min: Math.ceil(points / 20), max: points * 20 };
-    if (mode === 'custom_ratio') {
-      const f = parseFloat(customRatioVal) || 20;
-      return { min: Math.ceil(points / f), max: points * f };
-    }
     if (mode === 'casual') {
       const pct = (parseFloat(casualPctVal) || 20) / 100;
       return { min: Math.ceil(points * (1 - pct)), max: Math.floor(points * (1 + pct)) };
     }
-    return { min: 0, max: Infinity };
+    const f = getEffectiveRatioFactor(mode, customRatioVal, worldCfg);
+    if (!isFinite(f)) return { min: 0, max: Infinity };
+    return { min: Math.ceil(points / f), max: points * f };
   }
 
-  function canAttackByRatio(ownPoints, enemyPoints, mode, customRatioVal, casualPctVal) {
-    if (mode === 'off') return true;
-    ownPoints = Number(ownPoints) || 0;
-    enemyPoints = Number(enemyPoints) || 0;
-    if (ownPoints <= 0 || enemyPoints <= 0) return false;
-    const range = getAttackWindowRange(ownPoints, mode, customRatioVal, casualPctVal);
-    return enemyPoints >= range.min && enemyPoints <= range.max;
+  function evaluatePairAttackability(ownPlayer, enemyPlayer, mode, customRatioVal, casualPctVal, ratioDir, maxDist, minDist, worldCfg, overrideStatus) {
+    if (overrideStatus === 'block') {
+      return { canAttack: false, reasons: ['ручной блок (рестарт/защита)'], overridden: 'block' };
+    }
+    if (overrideStatus === 'allow') {
+      if (maxDist !== null && !(minDist <= maxDist)) {
+        return { canAttack: false, reasons: [`дистанция ${minDist.toFixed(1)} > ${maxDist}`], overridden: 'allow' };
+      }
+      return { canAttack: true, reasons: [], overridden: 'allow' };
+    }
+
+    let ownPts = Number(ownPlayer.points) || 0;
+    let enemyPts = Number(enemyPlayer.points) || 0;
+    let reasons = [];
+
+    if (ownPts <= 0 || enemyPts <= 0) {
+      reasons.push('нет очков');
+    } else if (mode !== 'off') {
+      let fwd = getAttackWindowRange(ownPts, mode, customRatioVal, casualPctVal, worldCfg);
+      let okFwd = enemyPts >= fwd.min && enemyPts <= fwd.max;
+      let okRev = true;
+      if (ratioDir === 'both') {
+        let rev = getAttackWindowRange(enemyPts, mode, customRatioVal, casualPctVal, worldCfg);
+        okRev = ownPts >= rev.min && ownPts <= rev.max;
+      }
+      if (!okFwd || !okRev) {
+        reasons.push(`соотношение (окно врага: ${formatPoints(fwd.min)}–${formatPoints(fwd.max)})`);
+      }
+    }
+
+    if (maxDist !== null && !(minDist <= maxDist)) {
+      reasons.push(`дистанция ${minDist.toFixed(1)} > ${maxDist}`);
+    }
+
+    return { canAttack: reasons.length === 0, reasons: reasons, overridden: null };
   }
 
   function getPointsTier(points) {
@@ -209,7 +290,7 @@ javascript:(function(){
   }
 
   let panelHtml = `
-  <div id="twAdvancedScannerWin" style="position:fixed; top:35px; left:50px; z-index:99999; background:#f4e4bc; border:2px solid #7d510f; width:960px; height:850px; box-shadow:0 0 15px rgba(0,0,0,0.5); display:flex; flex-direction:column; border-radius:6px; font-family:Verdana; font-size:11px;">
+  <div id="twAdvancedScannerWin" style="position:fixed; top:35px; left:50px; z-index:99999; background:#f4e4bc; border:2px solid #7d510f; width:1000px; height:860px; box-shadow:0 0 15px rgba(0,0,0,0.5); display:flex; flex-direction:column; border-radius:6px; font-family:Verdana; font-size:11px;">
       <div class="resize-handle resize-top" style="position:absolute; top:-8px; left:0; right:0; height:16px; cursor:n-resize; z-index:999999;"></div>
       <div class="resize-handle resize-bottom" style="position:absolute; bottom:-8px; left:0; right:0; height:16px; cursor:s-resize; z-index:999999;"></div>
       <div class="resize-handle resize-left" style="position:absolute; top:0; bottom:0; left:-8px; width:16px; cursor:w-resize; z-index:999999;"></div>
@@ -221,15 +302,19 @@ javascript:(function(){
       </div>
 
       <div style="padding:10px; flex-grow:1; overflow:hidden; display:flex; flex-direction:column; gap:8px;">
-          <!-- Панель соотношения очков -->
-          <div style="background:#e9f5e9; border:1px solid #81c784; padding:6px 10px; border-radius:4px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; justify-content:space-between; flex-shrink:0;">
-              <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-                  <b style="color:#1b5e20;">⚖️ Соотношение очков:</b>
+          <div style="background:#e9f5e9; border:1px solid #81c784; padding:6px 10px; border-radius:4px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:space-between; flex-shrink:0;">
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                  <b style="color:#1b5e20;">⚖️ Соотношение:</b>
                   <select id="twRatioMode" style="padding:2px 6px; font-weight:bold;">
+                      <option value="auto" ${savedRatioMode === 'auto' ? 'selected' : ''}>Авто из настроек мира</option>
                       <option value="20_1" ${savedRatioMode === '20_1' ? 'selected' : ''}>20 к 1 (Стандарт)</option>
                       <option value="casual" ${savedRatioMode === 'casual' ? 'selected' : ''}>Казуал (±% от очков)</option>
                       <option value="custom_ratio" ${savedRatioMode === 'custom_ratio' ? 'selected' : ''}>Свой коэфф. (X к 1)</option>
                       <option value="off" ${savedRatioMode === 'off' ? 'selected' : ''}>Без лимита</option>
+                  </select>
+                  <select id="twRatioDir" style="padding:2px 6px;">
+                      <option value="one_way" ${savedRatioDir === 'one_way' ? 'selected' : ''}>В одну сторону (свой → враг)</option>
+                      <option value="both" ${savedRatioDir === 'both' ? 'selected' : ''}>Двусторонний коридор</option>
                   </select>
                   <div id="twCustomRatioBox" style="display:${savedRatioMode === 'custom_ratio' ? 'flex' : 'none'}; align-items:center; gap:4px;">
                       <input type="number" id="twCustomRatio" value="${savedCustomRatio}" min="1" max="100" style="width:45px; padding:2px; text-align:center;">
@@ -240,11 +325,20 @@ javascript:(function(){
                       <input type="number" id="twCasualPct" value="${savedCasualPct}" min="1" max="100" style="width:45px; padding:2px; text-align:center;">
                       <span>%</span>
                   </div>
+                  <span style="font-size:10px; color:#2e7d32;">
+                      Порог защиты новичка (оценка): <input type="number" id="twBpThreshold" value="${savedBpThreshold}" min="0" step="100" style="width:62px; padding:1px 3px; text-align:center;">
+                  </span>
               </div>
-              <label style="cursor:pointer; color:#b71c1c; font-weight:bold;"><input type="checkbox" id="twHideReservations" ${savedHideReservations?'checked':''}> Убирать забронированные деревни</label>
+              <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                  <label style="cursor:pointer; color:#5b3511; font-weight:bold;"><input type="checkbox" id="twShowUnpaired" ${savedShowUnpaired?'checked':''}> Показывать «нет пары»</label>
+                  <label style="cursor:pointer; color:#b71c1c; font-weight:bold;"><input type="checkbox" id="twHideReservations" ${savedHideReservations?'checked':''}> Убирать бронь</label>
+              </div>
           </div>
 
-          <!-- Поля ввода племён/игроков -->
+          <div id="twWorldConfigBar" style="background:#fff8e1; border:1px solid #e0c070; padding:4px 8px; border-radius:4px; font-size:10px; color:#5b3511; flex-shrink:0;">
+              Настройки мира: <i>загрузятся при сканировании</i>. Дамп карты не содержит дату рестарта и таймер защиты новичка — используйте кнопки исключений на карточке врага и точечную проверку.
+          </div>
+
           <div style="display:flex; gap:8px; flex-shrink:0;">
               <div style="flex:2;">
                   <label><b>Враги (племена или ники через запятую):</b></label><br>
@@ -260,10 +354,8 @@ javascript:(function(){
               </div>
           </div>
 
-          <!-- Кнопка запуска -->
           <button id="twStartScanBtn" style="background:#7d0f0f; color:#fff; border:1px solid #4a0606; padding:8px; cursor:pointer; font-weight:bold; font-size:12px; flex-shrink:0;">🚀 Построить список по врагам</button>
 
-          <!-- Область результатов -->
           <div id="twScanResults" style="background:#fff; border:1px solid #7d510f; padding:8px; flex-grow:1; overflow-y:auto; border-radius:4px;">
               Введите теги и нажмите <b>«Построить список по врагам»</b>.
           </div>
@@ -287,6 +379,9 @@ javascript:(function(){
     localStorage.setItem(`tw_scanner_own_${game_data.world}`, $('#twOwnInput').val());
     localStorage.setItem(`tw_scanner_maxdist_${game_data.world}`, $('#twMaxDist').val());
     localStorage.setItem(`tw_scanner_hidereservations_${game_data.world}`, $('#twHideReservations').is(':checked'));
+    localStorage.setItem(`tw_scanner_showunpaired_${game_data.world}`, $('#twShowUnpaired').is(':checked'));
+    localStorage.setItem(`tw_scanner_bpthreshold_${game_data.world}`, $('#twBpThreshold').val());
+    localStorage.setItem(`tw_scanner_ratiodir_${game_data.world}`, $('#twRatioDir').val());
     localStorage.setItem(`tw_scanner_ratiomode_${game_data.world}`, $('#twRatioMode').val());
     localStorage.setItem(`tw_scanner_customratio_${game_data.world}`, $('#twCustomRatio').val());
     localStorage.setItem(`tw_scanner_casualpct_${game_data.world}`, $('#twCasualPct').val());
@@ -294,93 +389,137 @@ javascript:(function(){
 
   $('#twAdvancedScannerWin input, #twAdvancedScannerWin select').on('input change', function() {
     saveStateToStorage();
-    if ($(this).attr('id') === 'twHideReservations' && window.twEnemyFirstData) {
+    let id = $(this).attr('id');
+    if (['twHideReservations', 'twShowUnpaired', 'twBpThreshold', 'twRatioDir', 'twRatioMode', 'twCustomRatio', 'twCasualPct', 'twMaxDist'].includes(id) && window.twEnemyFirstData) {
+      let maxDistVal = $('#twMaxDist').val().trim();
+      window.twEnemyFirstData.maxDist = maxDistVal !== '' ? parseFloat(maxDistVal) : null;
       renderEnemyFirstBlocks();
     }
   });
 
-  // Рендер блоков по врагам
   function renderEnemyFirstBlocks() {
     let data = window.twEnemyFirstData;
     let $resBox = $('#twScanResults');
     if (!data) return;
 
     let hideReservations = $('#twHideReservations').is(':checked');
+    let showUnpaired = $('#twShowUnpaired').is(':checked');
     let ratioMode = $('#twRatioMode').val();
+    let ratioDir = $('#twRatioDir').val();
     let customRatioVal = $('#twCustomRatio').val();
     let casualPctVal = $('#twCasualPct').val();
+    let bpThreshold = Math.max(0, parseInt($('#twBpThreshold').val(), 10) || 0);
+    let worldCfg = data.worldConfig || { ratio: 20, ratioDays: 0 };
+    let overrides = loadOverrides();
 
     let tiersMap = {};
+    let pairedCount = 0;
+    let unpairedCount = 0;
 
     data.enemyPlayers.forEach(ep => {
-      // Фильтруем деревни врага по брони
-      let validVillages = ep.villages.filter(ev => {
-        if (hideReservations && ev.isReserved) return false;
-        return true;
-      });
-
+      let validVillages = ep.villages.filter(ev => !(hideReservations && ev.isReserved));
       if (validVillages.length === 0) return;
 
-      // Ищем наших игроков, которые могут атаковать этого врага по соотношению очков
-      let validAttackers = [];
-      data.ownPlayers.forEach(op => {
-        if (!canAttackByRatio(op.points, ep.points, ratioMode, customRatioVal, casualPctVal)) return;
+      let nameKey = normalizeNameKey(ep.name);
+      let overrideStatus = overrides[nameKey] || null;
 
-        // Вычисляем мин. дистанцию от этого игрока до деревень врага
+      let evaluated = [];
+      data.ownPlayers.forEach(op => {
         let minD = Infinity;
         validVillages.forEach(v => {
           let dist = Math.sqrt(Math.pow(v.x - op.sampleX, 2) + Math.pow(v.y - op.sampleY, 2));
           if (dist < minD) minD = dist;
         });
 
-        if (data.maxDist !== null && minD > data.maxDist) return;
-
-        validAttackers.push({
+        let check = evaluatePairAttackability(op, ep, ratioMode, customRatioVal, casualPctVal, ratioDir, data.maxDist, minD, worldCfg, overrideStatus);
+        evaluated.push({
           ownName: op.name,
           allyTag: op.allyTag,
           points: op.points,
-          minDist: minD
+          minDist: minD,
+          canAttack: check.canAttack,
+          reasons: check.reasons
         });
       });
 
-      if (validAttackers.length === 0) return;
+      let allowedAttackers = evaluated.filter(e => e.canAttack).sort((a, b) => a.minDist - b.minDist);
+      let blockedAttackers = evaluated.filter(e => !e.canAttack).sort((a, b) => a.minDist - b.minDist);
 
-      validAttackers.sort((a, b) => a.minDist - b.minDist);
+      let hasPair = allowedAttackers.length > 0;
+      if (!hasPair && !showUnpaired) return;
+
+      if (hasPair) pairedCount++;
+      else unpairedCount++;
 
       let tier = getPointsTier(ep.points);
       if (!tiersMap[tier.id]) tiersMap[tier.id] = { meta: tier, items: [] };
 
-      let winRange = getAttackWindowRange(ep.points, ratioMode, customRatioVal, casualPctVal);
+      let winRange = getAttackWindowRange(ep.points, ratioMode, customRatioVal, casualPctVal, worldCfg);
       let rangeText = ratioMode === 'off' ? 'Без ограничений' : `${formatPoints(winRange.min)} — ${formatPoints(winRange.max)} очк.`;
+      let bpRiskBadge = (bpThreshold > 0 && ep.points > 0 && ep.points <= bpThreshold)
+        ? ' <span style="background:#fff3cd; color:#7a4f01; border:1px solid #e0b84c; border-radius:3px; padding:1px 5px; font-size:10px; font-weight:bold;">⚠️ риск защиты новичка</span>'
+        : '';
+      let overrideBadge = overrideStatus === 'allow'
+        ? ' <span style="background:#e8f5e9; color:#1b5e20; border:1px solid #81c784; border-radius:3px; padding:1px 5px; font-size:10px; font-weight:bold;">✅ разрешено вручную</span>'
+        : (overrideStatus === 'block'
+          ? ' <span style="background:#fdecea; color:#7d0f0f; border:1px solid #ef9a9a; border-radius:3px; padding:1px 5px; font-size:10px; font-weight:bold;">🔒 блок/рестарт вручную</span>'
+          : '');
+
+      let firstVillage = validVillages[0];
+      let spotCheckUrl = `${window.location.origin}/game.php?village=${game_data.village.id}&screen=place&target=${firstVillage.id}`;
 
       let coordsList = validVillages.map(v => `<a href="${v.mapUrl}" target="_blank" style="color:#0d47a1; text-decoration:underline; font-weight:bold;">${v.coord}</a>`).join(', ');
 
-      let attackersListHtml = validAttackers.map((atk, i) => `
-        <div style="background:#fff; border:1px solid #ebd9b5; padding:4px 8px; border-radius:3px; display:flex; justify-content:space-between; align-items:center;">
-          <span><b>${i + 1}. Наш игрок:</b> ${atk.ownName} <span style="color:#666;">[${atk.allyTag}]</span> — <span style="color:#1b5e20; font-weight:bold;">${formatPoints(atk.points)} очк.</span></span>
-          <span style="font-size:10px; color:#555;">Мин. дистанция: <b>${atk.minDist.toFixed(1)} п.</b></span>
-        </div>
-      `).join('');
+      let allowedHtml = allowedAttackers.length
+        ? allowedAttackers.map((atk, i) => `
+            <div style="background:#f1f8e9; border:1px solid #a5d6a7; padding:4px 8px; border-radius:3px; display:flex; justify-content:space-between; align-items:center;">
+              <span><b>${i + 1}. ✅ Можно:</b> ${escapeHtml(atk.ownName)} <span style="color:#666;">[${escapeHtml(atk.allyTag)}]</span> — <span style="color:#1b5e20; font-weight:bold;">${formatPoints(atk.points)} очк.</span></span>
+              <span style="font-size:10px; color:#2e7d32;">Дистанция: <b>${atk.minDist.toFixed(1)} п.</b></span>
+            </div>
+          `).join('')
+        : `<div style="background:#f5f5f5; border:1px dashed #999; color:#555; padding:6px 8px; border-radius:3px; font-size:11px;"><b>нет пары</b></div>`;
+
+      let blockedHtml = blockedAttackers.length
+        ? `<details style="margin-top:5px;">
+             <summary style="cursor:pointer; color:#8d6e63; font-size:10px; font-weight:bold;">⛔ Нельзя атаковать по правилам/дистанции (${blockedAttackers.length})</summary>
+             <div style="display:flex; flex-direction:column; gap:3px; margin-top:4px;">
+               ${blockedAttackers.slice(0, 8).map(atk => `
+                 <div style="background:#fafafa; border:1px solid #e0e0e0; padding:3px 7px; border-radius:3px; display:flex; justify-content:space-between; font-size:10px; color:#666;">
+                   <span>${escapeHtml(atk.ownName)} [${escapeHtml(atk.allyTag)}] — ${formatPoints(atk.points)} очк.</span>
+                   <span>${escapeHtml(atk.reasons.join(', '))}</span>
+                 </div>
+               `).join('')}
+               ${blockedAttackers.length > 8 ? `<div style="font-size:10px; color:#888;">...ещё ${blockedAttackers.length - 8}</div>` : ''}
+             </div>
+           </details>`
+        : '';
 
       let blockHtml = `
-      <div style="border:1px solid #c1a264; background:#fffcf2; border-radius:5px; margin-bottom:8px; padding:8px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #e3c696; padding-bottom:4px; margin-bottom:6px;">
+      <div style="border:1px solid ${hasPair ? '#c1a264' : '#c7c7c7'}; background:${hasPair ? '#fffcf2' : '#fafafa'}; border-radius:5px; margin-bottom:8px; padding:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #e3c696; padding-bottom:4px; margin-bottom:6px; gap:6px; flex-wrap:wrap;">
           <div>
-            <b style="font-size:12px; color:#7d0f0f;">🎯 Враг: ${ep.name}</b> <span style="color:#666;">[${ep.allyTag}]</span> — <span style="color:#000; font-weight:bold;">${formatPoints(ep.points)} очк.</span>
+            <b style="font-size:12px; color:#7d0f0f;">🎯 Враг: ${escapeHtml(ep.name)}</b> <span style="color:#666;">[${escapeHtml(ep.allyTag)}]</span> — <span style="color:#000; font-weight:bold;">${formatPoints(ep.points)} очк.</span>${bpRiskBadge}${overrideBadge}
+            ${!hasPair ? '<span style="margin-left:6px; background:#eee; color:#444; border:1px solid #bbb; border-radius:3px; padding:1px 6px; font-size:10px; font-weight:bold;">нет пары</span>' : ''}
           </div>
-          <span style="font-size:10px; background:#f4e4bc; padding:2px 6px; border-radius:3px; border:1px solid #d8c29d;">
-            🎯 Доступное окно очков: <b>${rangeText}</b>
-          </span>
+          <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
+            <span style="font-size:10px; background:#f4e4bc; padding:2px 6px; border-radius:3px; border:1px solid #d8c29d;">
+              🎯 Окно: <b>${rangeText}</b>
+            </span>
+            <a href="${spotCheckUrl}" target="_blank" style="font-size:10px; background:#e3f2fd; color:#0d47a1; border:1px solid #90caf9; border-radius:3px; padding:2px 6px; text-decoration:none; font-weight:bold;">🔍 Проверить</a>
+            <button class="twOverrideBtn" data-player="${escapeHtml(nameKey)}" data-mode="allow" style="font-size:10px; padding:1px 5px; cursor:pointer; background:#e8f5e9; border:1px solid #66bb6a; border-radius:3px;">✅</button>
+            <button class="twOverrideBtn" data-player="${escapeHtml(nameKey)}" data-mode="block" style="font-size:10px; padding:1px 5px; cursor:pointer; background:#fdecea; border:1px solid #ef5350; border-radius:3px;">🔒</button>
+            <button class="twOverrideBtn" data-player="${escapeHtml(nameKey)}" data-mode="clear" style="font-size:10px; padding:1px 5px; cursor:pointer; background:#eee; border:1px solid #bdbdbd; border-radius:3px;">↩️</button>
+          </div>
         </div>
 
         <div style="margin-bottom:6px; font-size:11px; color:#333; line-height:1.4; background:#fff; padding:5px 8px; border:1px solid #ebd9b5; border-radius:3px;">
           📍 <b>Координаты деревень врага (${validVillages.length} шт.):</b><br>${coordsList}
         </div>
 
-        <div style="font-weight:bold; color:#5b3511; margin-bottom:4px; font-size:11px;">⚔️ Список наших игроков, которые могут его атаковать (${validAttackers.length}):</div>
         <div style="display:flex; flex-direction:column; gap:4px;">
-          ${attackersListHtml}
+          ${allowedHtml}
         </div>
+        ${blockedHtml}
       </div>`;
 
       tiersMap[tier.id].items.push(blockHtml);
@@ -388,12 +527,19 @@ javascript:(function(){
 
     let finalHtml = '';
     let tierOrder = ['tier_1', 'tier_2', 'tier_3', 'tier_4', 'tier_5'];
-    let totalItems = 0;
+    let totalItems = pairedCount + unpairedCount;
+
+    if (totalItems > 0) {
+      finalHtml += `
+        <div style="background:#f4e4bc; border:1px solid #c1a264; padding:5px 10px; margin-bottom:8px; border-radius:4px; font-size:11px; color:#5b3511;">
+          Всего врагов в списке: <b>${totalItems}</b> (с деревнями: <b>${data.enemyPlayers.length}</b>) — можно атаковать: <b style="color:#1b5e20;">${pairedCount}</b>, нет пары: <b style="color:#555;">${unpairedCount}</b>
+        </div>
+      `;
+    }
 
     tierOrder.forEach(tId => {
       if (tiersMap[tId] && tiersMap[tId].items.length > 0) {
         let t = tiersMap[tId];
-        totalItems += t.items.length;
         finalHtml += `
           <div style="background:${t.meta.bg}; border-left:4px solid ${t.meta.color}; padding:5px 10px; margin:8px 0 6px 0; font-weight:bold; color:${t.meta.color}; font-size:12px;">
             ${t.meta.title} — врагов: ${t.items.length}
@@ -408,6 +554,16 @@ javascript:(function(){
     }
 
     $resBox.html(finalHtml);
+
+    $resBox.find('.twOverrideBtn').off('click').on('click', function() {
+      const pKey = $(this).attr('data-player');
+      const mode = $(this).attr('data-mode');
+      const map = loadOverrides();
+      if (mode === 'clear') delete map[pKey];
+      else map[pKey] = mode;
+      saveOverrides(map);
+      renderEnemyFirstBlocks();
+    });
   }
 
   // Запуск сканирования
@@ -426,24 +582,35 @@ javascript:(function(){
     let enemyQueries = enemyInput.split(',').map(s => s.trim().toLowerCase()).filter(s => s.length > 0);
     let ownQueries = ownInput.split(',').map(s => s.trim().toLowerCase()).filter(s => s.length > 0);
     let $resBox = $('#twScanResults');
-    
-    $resBox.html('🔄 Загрузка данных карты и построение списков...');
+
+    $resBox.html('🔄 Загрузка настроек мира и данных карты...');
 
     let mapBase = location.origin + '/map/';
     let sitterParam = typeof window.sitter_id !== 'undefined' && window.sitter_id ? `t=${window.sitter_id}&` : '';
-    let villageParam = game_data.village ? `village=${game_data.village}&` : '';
+    let villageParam = game_data.village ? `village=${game_data.village.id || game_data.village}&` : '';
     let baseGameUrl = `game.php?${sitterParam}${villageParam}`;
 
     $.when(
       $.get(mapBase + 'player.txt').catch(() => ({responseText: ''})),
       $.get(mapBase + 'village.txt').catch(() => ({responseText: ''})),
       $.get(mapBase + 'ally.txt').catch(() => ({responseText: ''})),
-      $.get(baseGameUrl + 'screen=ally&mode=reservations').catch(() => ({responseText: ''}))
-    ).done(function(playerRes, villageRes, allyRes, resRes){
-      let pText = playerRes[0] || '';
-      let vText = villageRes[0] || '';
-      let aText = allyRes[0] || '';
-      let resHtml = resRes[0] || '';
+      $.get(baseGameUrl + 'screen=ally&mode=reservations').catch(() => ({responseText: ''})),
+      $.ajax({ url: location.origin + '/interface.php?func=get_config', dataType: 'text' }).catch(() => '')
+    ).done(function(playerRes, villageRes, allyRes, resRes, cfgRes){
+      let pText = (Array.isArray(playerRes) ? playerRes[0] : playerRes) || '';
+      let vText = (Array.isArray(villageRes) ? villageRes[0] : villageRes) || '';
+      let aText = (Array.isArray(allyRes) ? allyRes[0] : allyRes) || '';
+      let resHtml = (Array.isArray(resRes) ? resRes[0] : resRes) || '';
+      let cfgXml = (Array.isArray(cfgRes) ? cfgRes[0] : cfgRes) || '';
+      let worldCfg = parseWorldConfigXml(cfgXml);
+
+      $('#twWorldConfigBar').html(
+        `Настройки мира (<b>${escapeHtml(game_data.world)}</b>): соотношение <b>${worldCfg.ratio}:1</b>` +
+        (worldCfg.ratioDays ? `, дней: <b>${worldCfg.ratioDays}</b>` : '') +
+        (worldCfg.speed ? `, скорость: <b>${worldCfg.speed}</b>` : '') +
+        (worldCfg.unitSpeed ? `, войск: <b>${worldCfg.unitSpeed}</b>` : '') +
+        ` · Защита новичка/рестарт в дампе карты отсутствуют (используйте ✅/🔒/↩️ и «🔍 Проверить»).`
+      );
 
       let reservationsMap = {};
       $(resHtml).find('tr[id^="reservation_"]').each(function(){
@@ -506,7 +673,8 @@ javascript:(function(){
       vText.split('\n').forEach(line => {
         if(!line.trim()) return;
         let parts = line.split(',');
-        if(parts.length >= 5) {
+        if(parts.length >= 6) {
+          let vId = parts[0].trim();
           let vName = decodeURIComponent(parts[1].replace(/\+/g, ' '));
           let x = parseInt(parts[2], 10), y = parseInt(parts[3], 10);
           let pId = parts[4].trim();
@@ -515,6 +683,7 @@ javascript:(function(){
           if(enemyPlayersMap[pId]) {
             let mapUrl = `${window.location.origin}/game.php?screen=map&x=${x}&y=${y}`;
             enemyPlayersMap[pId].villages.push({
+              id: vId,
               name: vName,
               coord: coord,
               x: x,
@@ -536,7 +705,8 @@ javascript:(function(){
       window.twEnemyFirstData = {
         ownPlayers: ownList,
         enemyPlayers: enemyList,
-        maxDist: maxDist
+        maxDist: maxDist,
+        worldConfig: worldCfg
       };
 
       renderEnemyFirstBlocks();
